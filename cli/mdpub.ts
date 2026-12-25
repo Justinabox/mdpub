@@ -106,10 +106,10 @@ const isRemote = (u: string) => /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(u)
 interface Asset { path: string, name: string, type: string }
 
 /**
- * A document from someone else could point at private files, so only upload what it plausibly needs:
- * files next to it, plus images and media from anywhere. Hidden files never count.
+ * A document from someone else could point at private files or unlisted pages, so only follow references
+ * it plausibly needs: files next to it, plus images and media from anywhere. Hidden files never count.
  */
-function mayUpload(real: string, dir: string) {
+function mayFollow(real: string, dir: string) {
   const rel = relative(realpathSync(dir), real)
   const inside = rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
   if ((inside ? rel : real).split(sep).some(part => part.startsWith('.'))) return false
@@ -140,13 +140,13 @@ function rewriteLocalRefs(source: string, file: string, slug: string, kind: 'md'
     if (!existsSync(abs) || !statSync(abs).isFile()) return
     const real = realpathSync(abs)
     const linkedSlug = state.files[real]
-    if (linkedSlug) return `/${linkedSlug}${suffix}`
     const ext = extname(real).toLowerCase()
-    if (['.md', '.markdown', '.html', '.htm'].includes(ext)) return // unpublished sibling doc: leave as-is
-    if (!allFiles && !mayUpload(real, dir)) {
+    if (!linkedSlug && ['.md', '.markdown', '.html', '.htm'].includes(ext)) return // unpublished sibling doc: leave as-is
+    if (!allFiles && !mayFollow(real, dir)) {
       skipped.add(real)
       return
     }
+    if (linkedSlug) return `/${linkedSlug}${suffix}`
     touched.add(real)
     let asset = assets.get(real)
     if (!asset) {
@@ -198,7 +198,7 @@ function rewriteLocalRefs(source: string, file: string, slug: string, kind: 'md'
 }
 
 async function uploadAssets(slug: string, assets: Asset[]) {
-  let uploaded = 0
+  const uploaded: string[] = []
   const queue = [...assets]
   await Promise.all(Array.from({ length: Math.min(6, queue.length) }, async () => {
     for (let a = queue.shift(); a; a = queue.shift()) {
@@ -209,7 +209,7 @@ async function uploadAssets(slug: string, assets: Asset[]) {
         headers: { 'content-type': a.type },
         body: readFileSync(a.path),
       })
-      uploaded++
+      uploaded.push(a.path)
     }
   }))
   return uploaded
@@ -238,11 +238,13 @@ async function publish(file: string, opts: { slug?: string, quiet?: boolean, all
     writeJson(STATE_FILE, state)
   }
   if (!opts.quiet) {
-    const extra = assets.length ? c.dim(` · ${assets.length} asset${assets.length > 1 ? 's' : ''}${uploaded ? `, ${uploaded} uploaded` : ''}`) : ''
+    const extra = assets.length ? c.dim(` · ${assets.length} asset${assets.length > 1 ? 's' : ''}${uploaded.length ? `, ${uploaded.length} uploaded` : ''}`) : ''
     console.log(`${c.green('✓')} ${result.created ? 'Published' : 'Updated'} ${c.bold(result.title)}${extra}`)
-    for (const path of skipped) console.log(`  ${c.red('Not uploaded:')} ${path.replace(homedir(), '~')}`)
+    for (const path of skipped) console.log(`  ${c.red('Skipped')} ${path.replace(homedir(), '~')}`)
     if (skipped.size) console.log(c.dim('  Hidden files, and non-media files outside the document\'s folder, need --all-files.'))
   }
+  // Always name what went online, including in watch mode.
+  for (const path of uploaded) console.log(c.dim(`  Uploaded ${path.replace(homedir(), '~')}`))
   return { ...result, touched }
 }
 
@@ -276,7 +278,7 @@ ${c.bold('Usage')}
 ${c.bold('Options')}
   -s, --slug <slug>            choose the link: ${endpoint || 'https://docs.example.com'}/<slug>
   -o, --open                   open the page after publishing
-      --all-files              also upload linked files that are hidden or outside the document's folder
+      --all-files              also follow links to files that are hidden or outside the document's folder
       --endpoint <url>         with login: the server to publish to
   -h, --help
 
@@ -341,7 +343,17 @@ async function main() {
     case 'watch': {
       if (!rest[0]) die('Usage: mdpub watch <file>')
       const file = resolveFile(rest[0])
-      let { url, touched } = await publish(file, { slug: values.slug, allFiles: values['all-files'] })
+      let touched = new Set<string>()
+      let seen = new Map<string, number | undefined>()
+      const mtime = (p: string) => statSync(p, { throwIfNoEntry: false })?.mtimeMs
+      const note = () => {
+        for (const p of [file, ...touched]) if (!seen.has(p)) seen.set(p, mtime(p))
+      }
+      note()
+      const first = await publish(file, { slug: values.slug, allFiles: values['all-files'] })
+      const url = first.url
+      touched = first.touched
+      note()
       console.log(`  ${c.cyan(url)}${copy(url) ? c.dim('  (copied)') : ''}`)
       openUrl(`${url}?live`)
       console.log(c.dim('  Watching for changes — Ctrl-C to stop'))
@@ -353,9 +365,8 @@ async function main() {
       const rewatch = () => {
         for (const d of dirs()) {
           if (watchers.has(d)) continue
-          watchers.set(d, watch(d, (_e, name) => {
-            const changed = name && (isAbsolute(name) ? name : join(d, name))
-            if (changed && changed !== file && !touched.has(changed)) return
+          // The reported file name is unreliable when several files change at once, so run() checks for itself.
+          watchers.set(d, watch(d, () => {
             clearTimeout(timer)
             timer = setTimeout(run, 200)
           }))
@@ -365,10 +376,13 @@ async function main() {
         if (busy) return void (timer = setTimeout(run, 200))
         busy = true
         try {
-          if (!existsSync(file)) return
-          const t = Date.now();
+          if (!existsSync(file) || ![file, ...touched].some(p => mtime(p) !== seen.get(p))) return
+          const t = Date.now()
+          seen = new Map()
+          note();
           ({ touched } = await publish(file, { slug: values.slug, quiet: true, allFiles: values['all-files'] }))
           console.log(`${c.dim(new Date().toLocaleTimeString())} ${c.green('↻')} updated ${c.dim(`${Date.now() - t}ms`)}`)
+          note()
           rewatch()
         }
         catch (e) {

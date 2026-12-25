@@ -5,6 +5,7 @@ Turn a local markdown file into a nice web page on your own domain, with one com
 ```console
 $ mdpub essay.md
 ✓ Published The Quiet Art of Shipping Words · 1 asset, 1 uploaded
+  Uploaded ~/essays/photo.jpg
   https://docs.example.com/essay-k3m9p  (copied)
 ```
 
@@ -82,7 +83,10 @@ Now try `mdpub README.md`.
 
 Add `--slug my-essay` to choose the link yourself, or `--open` to open the page after publishing.
 
-Hidden files, and files outside the document's folder that aren't images, video or audio, are skipped unless you add `--all-files`. That way a document you got from someone else can't quietly publish your private files.
+mdpub names every file it uploads. Hidden files, and files outside the document's folder that aren't images, video or audio, are skipped unless you add `--all-files`. The same goes for links to your other published pages.
+
+> [!WARNING]
+> Read a file from someone else before you publish it. Anything it refers to in its own folder is uploaded too, and any HTML or scripts inside it will run on your domain.
 
 mdpub remembers which link belongs to which file by the file's location. If you move or rename a file, pass `--slug` once to keep its old link.
 
